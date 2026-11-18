@@ -1,54 +1,108 @@
-# 2) 사용 행 필터링: 모든 VISCODE + CN/AD
-use = df.copy()
-use["DX_bl"] = use["DX_bl"].astype(str).str.strip().str.upper()
-use = use[use["DX_bl"].isin(["CN", "AD"])]
 
-# 라벨 매핑
-label_map = {"CN": 0, "AD": 1}
+import pandas as pd
+from pathlib import Path
+
+# 1. 프로젝트 경로 설정
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "data"
+LABEL_DIR = ROOT / "metadata"
+
+LABEL_DIR.mkdir(parents=True, exist_ok=True)
+
+# 2. ADNIMERGE 데이터 불러오기
+src_path = DATA_DIR / "ADNIMERGE_23Sep2025.csv"
+
+if not src_path.exists():
+    raise FileNotFoundError(
+        "ADNIMERGE 파일을 찾을 수 없습니다."
+    )
+
+df = pd.read_csv(src_path, low_memory=False)
+
+# 3. 필수 컬럼 확인
+required_cols = ["PTID", "VISCODE", "DX_bl"]
+missing = [c for c in required_cols if c not in df.columns]
+
+if missing:
+    raise ValueError(f"필수 컬럼 누락: {missing}")
+
+# 4. 컬럼 정규화
+df["PTID"] = df["PTID"].astype("string").str.strip().str.upper()
+df["VISCODE"] = df["VISCODE"].astype("string").str.strip().str.lower()
+df["DX_bl"] = df["DX_bl"].astype("string").str.strip().str.upper()
+
+if "EXAMDATE" in df.columns:
+    df["EXAMDATE"] = pd.to_datetime(
+        df["EXAMDATE"], errors="coerce"
+    )
+else:
+    df["EXAMDATE"] = pd.NaT
+
+# 5. CN / AD 데이터 필터링
+use = df[df["DX_bl"].isin(["CN", "AD"])].copy()
+
+label_map = {
+    "CN": 0,
+    "AD": 1
+}
+
 use["label"] = use["DX_bl"].map(label_map)
 
-# 4) PTID별 3단계 선택(mXX -> 중 가장 빠른 날짜 선택)
+# 6. 방문 시점 우선순위 설정
+# bl → m00 → 기타 방문
 BL_SET = {"bl"}
 SC_SET = {"m00"}
 
-# 우선순위 플래그 및 Prio 컬럼 생성
-use["is_bl"] = use["VISCODE"].isin(BL_SET)
-use["is_sc"] = use["VISCODE"].isin(SC_SET)
-
-# 후속 방문
 use["prio"] = 2
-use.loc[use["is_sc"], "prio"] = 1
-use.loc[use["is_bl"], "prio"] = 0
+use.loc[use["VISCODE"].isin(SC_SET), "prio"] = 1
+use.loc[use["VISCODE"].isin(BL_SET), "prio"] = 0
 
-use = use.sort_values(["PTID", "prio", "EXAMDATE"], ascending=[True, True, True])
+# 7. 피험자별 우선 방문 선택
+use = use.sort_values(
+    ["PTID", "prio", "EXAMDATE"],
+    ascending=[True, True, True],
+    kind="stable",
+    na_position="last"
+)
 
-# PTID 유니크 확보 (최적의 1건만 남음)
-chosen = (use.drop_duplicates(subset=["PTID"], keep="first")
-             .assign(PTID=lambda d: d["PTID"].astype(str).str.strip().str.upper()))
+chosen = (
+    use.drop_duplicates(subset=["PTID"], keep="first")
+    .copy()
+    .reset_index(drop=True)
+)
 
-# 5) 저장
-out_cols_save = ["PTID", "label"]
-cls_save = chosen[out_cols_save].reset_index(drop=True)
+# 8. 최종 라벨 저장
+cls_save = chosen[["PTID", "label"]].copy()
 
 out_path = LABEL_DIR / "cls.csv"
 cls_save.to_csv(out_path, index=False)
 
-original_unique_ptids = df['PTID'].nunique()
-print(f"[전체 원본 데이터] 모든 방문 및 조건 포함, 고유 PTID 총 개수: {original_unique_ptids}개\n")
+# 9. 처리 결과 출력
+print("[라벨링 완료]")
+print(f"전체 피험자 수: {df['PTID'].nunique()}")
+print(f"선택된 피험자 수: {len(chosen)}")
 
-# 6) 결과 출력
-final_df = chosen
-vis = final_df["VISCODE"].astype(str).str.lower()
-is_bl_sel = vis.isin(BL_SET)
-is_sc_sel = vis.isin(SC_SET)
+print("\n라벨 분포:")
+print(chosen["label"].value_counts().sort_index())
 
-print(f"[라벨링 완료] 저장 경로: {out_path}")
-print(f"- 총 PTID: {final_df['PTID'].nunique()}")
-print(f"- 라벨 분포:\n{final_df['label'].value_counts(dropna=False)}")
+print("\n선택된 VISCODE 분포:")
+print(chosen["VISCODE"].value_counts())
 
-print("\n- VISCODE 선택 분포:")
-viscode_counts = final_df['VISCODE'].value_counts().sort_index()
-print(viscode_counts)
+# 10. 해마 및 전체 뇌 부피 통계
+cond_cols = ["Hippocampus", "WholeBrain"]
 
-print("\n- 주요 컬럼 통계 (선택된 데이터):")
-print(final_df[cond_cols].describe().T)
+if "Whole brain" in chosen.columns and "WholeBrain" not in chosen.columns:
+    chosen = chosen.rename(
+        columns={"Whole brain": "WholeBrain"}
+    )
+
+if all(col in chosen.columns for col in cond_cols):
+    for col in cond_cols:
+        chosen[col] = pd.to_numeric(
+            chosen[col], errors="coerce"
+        )
+
+    print("\n주요 특징 통계:")
+    print(chosen[cond_cols].describe().T)
+else:
+    print("\n해마/전체 뇌 부피 컬럼이 없어 통계를 생략합니다.")
