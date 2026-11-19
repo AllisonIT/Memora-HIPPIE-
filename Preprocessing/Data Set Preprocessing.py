@@ -1,123 +1,65 @@
-
-import re
-from pathlib import Path
-
 import pandas as pd
+from pathlib import Path
 
 # 1. 프로젝트 경로 설정
 ROOT = Path(__file__).resolve().parent.parent
-RAW = ROOT / "raw_nifti"
-MD = ROOT / "metadata"
+DATA_DIR = ROOT / "data"
+LABEL_DIR = ROOT / "metadata"
 
-MD.mkdir(parents=True, exist_ok=True)
+LABEL_DIR.mkdir(parents=True, exist_ok=True)
 
-# 2. PTID 추출 패턴
-PTID_PATTERNS = [
-    (re.compile(r"(\d{3})[_\-\s]?S[_\-\s]?(\d{4,5})", re.I), "forward"),
-    (re.compile(r"S[_\-\s]?(\d{4,5})[_\-\s]?(\d{3})", re.I), "reverse"),
-]
+# 2. ADNIMERGE 데이터 불러오기
+src_path = DATA_DIR / "ADNIMERGE_23Sep2025.csv"
 
-
-def norm_ptid(site_id, subject_id):
-    return f"{str(site_id).zfill(3)}_S_{str(subject_id).zfill(4)}"
-
-
-def extract_ptid(text):
-    """파일명이나 디렉터리명에서 ADNI PTID를 추출합니다."""
-    for pattern, direction in PTID_PATTERNS:
-        match = pattern.search(str(text))
-
-        if match:
-            if direction == "reverse":
-                return norm_ptid(match.group(2), match.group(1))
-
-            return norm_ptid(match.group(1), match.group(2))
-
-    return None
-
-
-# 3. 입력 폴더 확인
-if not RAW.is_dir():
+if not src_path.exists():
     raise FileNotFoundError(
-        "raw_nifti 폴더가 없습니다. MRI 데이터 경로를 확인하세요."
+        "ADNIMERGE 데이터 파일을 찾을 수 없습니다. "
+        "data 폴더에 원본 데이터를 배치하세요."
     )
 
-# 4. NIfTI 파일 목록 생성
-rows = []
+df = pd.read_csv(src_path, low_memory=False)
 
-for path in sorted(RAW.rglob("*.nii.gz")):
-    ptid = extract_ptid(path.name)
+# 3. 필수 컬럼 확인
+required_cols = ["PTID", "VISCODE"]
+missing = [c for c in required_cols if c not in df.columns]
 
-    if ptid is None:
-        ptid = extract_ptid(str(path.parent))
+if missing:
+    raise ValueError(f"필수 컬럼 누락: {missing}")
 
-    if ptid is None:
-        continue
-
-    rows.append({
-        "path": path.relative_to(ROOT).as_posix(),
-        "filename": path.name,
-        "PTID": ptid,
-    })
-
-filemap = pd.DataFrame(
-    rows, columns=["path", "filename", "PTID"]
-)
-
-if filemap.empty:
-    raise ValueError("PTID를 추출할 수 있는 NIfTI 파일이 없습니다.")
-
-filemap = filemap.drop_duplicates(
-    subset=["path"]
-).reset_index(drop=True)
-
-filemap.to_csv(MD / "filemap.csv", index=False)
-
-print(f"filemap.csv 생성 완료: {len(filemap)}개 파일")
-
-
-# 5. 분류 라벨 데이터 불러오기
-cls_path = MD / "cls.csv"
-
-if not cls_path.exists():
-    raise FileNotFoundError(
-        "cls.csv 파일이 없습니다. 라벨 데이터 경로를 확인하세요."
+# 4. 검사 날짜 변환
+if "EXAMDATE" in df.columns:
+    df["EXAMDATE"] = pd.to_datetime(
+        df["EXAMDATE"], errors="coerce"
     )
+else:
+    df["EXAMDATE"] = pd.NaT
 
-cls = pd.read_csv(cls_path)
+# 5. WholeBrain 컬럼명 표준화
+if "Whole brain" in df.columns and "WholeBrain" not in df.columns:
+    df = df.rename(columns={"Whole brain": "WholeBrain"})
 
-required_cols = {"PTID", "label"}
-missing_cols = required_cols - set(cls.columns)
+# 6. 방문 코드 및 피험자 ID 정규화
+df["VISCODE"] = df["VISCODE"].astype("string").str.strip().str.lower()
+df["PTID"] = df["PTID"].astype("string").str.strip().str.upper()
 
-if missing_cols:
-    raise ValueError(f"필수 컬럼 누락: {sorted(missing_cols)}")
+# 7. 전처리 대상 데이터
+use = df.copy()
 
-# 6. PTID 정규화
-cls["PTID"] = cls["PTID"].astype("string").str.strip().str.upper()
+# 8. 해마 및 전체 뇌 부피 컬럼 검증
+cond_cols = ["Hippocampus", "WholeBrain"]
+missing_cond = [c for c in cond_cols if c not in use.columns]
 
-# 7. MRI 파일과 라벨 데이터 연결
-merged_df = filemap.merge(
-    cls[["PTID", "label"]],
-    on="PTID",
-    how="inner",
-    validate="many_to_many"
-)
+if missing_cond:
+    raise ValueError(f"조건 컬럼 누락: {missing_cond}")
 
-# 8. 피험자별 첫 번째 파일 선택
-# 경로 기준 정렬이며, 최신 검사나 baseline 선택 기준은 아닙니다.
-train_index = (
-    merged_df.sort_values("path")
-    .drop_duplicates(subset=["PTID"], keep="first")
-    [["path", "PTID", "label"]]
-    .reset_index(drop=True)
-)
+# 9. 수치형 변환 및 결측 제거
+for col in cond_cols:
+    use[col] = pd.to_numeric(use[col], errors="coerce")
 
-# 9. 결과 저장
-train_index.to_csv(
-    MD / "train_index.csv",
-    index=False
-)
+use = use.dropna(subset=cond_cols).copy()
 
-print("train_index.csv 생성 완료")
-print(f"라벨 데이터 피험자 수: {cls['PTID'].nunique()}")
-print(f"매칭된 피험자 수: {len(train_index)}")
+# 10. 처리 결과 확인
+print("전처리 완료")
+print(f"원본 데이터 수: {len(df)}")
+print(f"전처리 후 데이터 수: {len(use)}")
+print(f"제거된 데이터 수: {len(df) - len(use)}")
