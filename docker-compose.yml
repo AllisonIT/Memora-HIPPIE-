@@ -1,0 +1,35 @@
+
+services:
+  backend:
+    build: ./backend
+    container_name: backend-api
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+      - ./data:/data
+    depends_on:
+      - mysql
+      - hippmapp3r
+
+  hippmapp3r:
+    build: ./hippmapp3r
+    container_name: hippmapp3r
+    volumes:
+      - ./data:/data
+
+  mysql:
+    image: mysql:8.0
+    container_name: mysql-db
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: memora
+      MYSQL_USER: ${MYSQL_USER:-memora_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD}
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+
+volumes:
+  mysql_data:
